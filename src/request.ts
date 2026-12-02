@@ -1,6 +1,6 @@
 import Axios, { AxiosError, AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios';
 import { Stream } from 'stream';
-import auth, { Auth, CloudType } from './Auth.js';
+import auth, { Auth, AuthType, CloudType } from './Auth.js';
 import { Logger } from './cli/Logger.js';
 import { app } from './utils/app.js';
 import { formatting } from './utils/formatting.js';
@@ -15,6 +15,11 @@ class Request {
   private req: AxiosInstance;
   private _logger?: Logger;
   private _debug: boolean = false;
+  private formDigests: Map<string, { value: string; expiresAt: number }> = new Map();
+
+  public clearFormDigests(): void {
+    this.formDigests.clear();
+  }
 
   public set debug(debug: boolean) {
     // if the value to set is the same as current value return early to avoid
@@ -34,7 +39,17 @@ class Request {
           if (config.responseType !== 'stream') {
             properties.push('data');
           }
-          await this._logger.logToStderr(JSON.stringify(formatting.filterObject(config, properties), null, 2));
+          const filtered = formatting.filterObject(config, properties);
+          if (filtered.headers) {
+            const sanitizedHeaders: Record<string, any> = { ...filtered.headers };
+            for (const key of Object.keys(sanitizedHeaders)) {
+              if (key.toLowerCase() === 'cookie') {
+                sanitizedHeaders[key] = '[REDACTED]';
+              }
+            }
+            filtered.headers = sanitizedHeaders;
+          }
+          await this._logger.logToStderr(JSON.stringify(filtered, null, 2));
         }
         return config;
       });
@@ -163,26 +178,54 @@ class Request {
     this.removeDoubleSlashes(options);
 
     try {
-      let accessToken = '';
+      const isAnonymous = Boolean(options.headers && options.headers['x-anonymous']);
 
-      if (options.headers && options.headers['x-anonymous']) {
-        accessToken = '';
-      }
-      else {
-        const url = options.headers && options.headers['x-resource'] ? options.headers['x-resource'] : options.url;
-        const resource: string = Auth.getResourceFromUrl(url as string);
-        accessToken = await auth.ensureAccessToken(resource, this._logger as Logger, this._debug);
-      }
-
-      if (options.headers) {
-        if (options.headers['x-anonymous']) {
-          delete options.headers['x-anonymous'];
+      if (!isAnonymous && auth.connection.authType === AuthType.FedAuth) {
+        const targetUrl = (options.headers && options.headers['x-resource'] ? options.headers['x-resource'] : options.url) as string;
+        if (!Auth.isSharePointUrl(targetUrl, auth.connection.spoUrl)) {
+          throw new Error(`Authentication type 'fedAuth' only supports SharePoint REST API (/_api/...) requests and cannot be used with '${targetUrl}'.`);
         }
+
+        const cookieHeader = auth.getFedAuthCookieHeader();
+        options.headers = options.headers || {};
+
         if (options.headers['x-resource']) {
           delete options.headers['x-resource'];
         }
-        if (accessToken !== '') {
-          options.headers.authorization = `Bearer ${accessToken}`;
+
+        options.headers.cookie = cookieHeader;
+
+        const method = (options.method || 'GET').toUpperCase();
+        const isWriteMethod = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'MERGE' || method === 'DELETE';
+        const isContextInfoRequest = /\/_api\/contextinfo(\?|$)/i.test(options.url || '');
+
+        if (isWriteMethod && !isContextInfoRequest && !this.hasHeader(options.headers, 'x-requestdigest')) {
+          const siteUrl = this.getSiteUrlForContextInfo(options.url!);
+          options.headers['X-RequestDigest'] = await this.getFedAuthRequestDigest(siteUrl, cookieHeader);
+        }
+      }
+      else {
+        let accessToken = '';
+
+        if (isAnonymous) {
+          accessToken = '';
+        }
+        else {
+          const url = options.headers && options.headers['x-resource'] ? options.headers['x-resource'] : options.url;
+          const resource: string = Auth.getResourceFromUrl(url as string);
+          accessToken = await auth.ensureAccessToken(resource, this._logger as Logger, this._debug);
+        }
+
+        if (options.headers) {
+          if (options.headers['x-anonymous']) {
+            delete options.headers['x-anonymous'];
+          }
+          if (options.headers['x-resource']) {
+            delete options.headers['x-resource'];
+          }
+          if (accessToken !== '') {
+            options.headers.authorization = `Bearer ${accessToken}`;
+          }
         }
       }
 
@@ -216,6 +259,58 @@ class Request {
 
       throw error;
     }
+  }
+
+  private hasHeader(headers: Record<string, any>, name: string): boolean {
+    const lowerName = name.toLowerCase();
+    return Object.keys(headers).some(key => key.toLowerCase() === lowerName && headers[key] !== undefined && headers[key] !== '');
+  }
+
+  private getSiteUrlForContextInfo(requestUrl: string): string {
+    const match = requestUrl.match(/^(https?:\/\/.+?)\/(?:_api|_vti_bin)(?:\/|$)/i);
+    if (match) {
+      return match[1];
+    }
+    const parsed = new URL(requestUrl);
+    return `${parsed.protocol}//${parsed.host}`;
+  }
+
+  private async getFedAuthRequestDigest(siteUrl: string, cookieHeader: string): Promise<string> {
+    const cacheKey = `${siteUrl.toLowerCase()}|${auth.connection.sessionFile || ''}`;
+    const cached = this.formDigests.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+
+    const res = await this.req({
+      url: `${siteUrl}/_api/contextinfo`,
+      method: 'POST',
+      headers: {
+        accept: 'application/json;odata=nometadata',
+        cookie: cookieHeader
+      },
+      data: '',
+      responseType: 'json'
+    });
+
+    const payload = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
+    const contextInfo = payload?.d?.GetContextWebInformation || payload;
+    const digestValue: string | undefined = contextInfo?.FormDigestValue;
+    const timeoutSeconds: number = typeof contextInfo?.FormDigestTimeoutSeconds === 'number'
+      ? contextInfo.FormDigestTimeoutSeconds
+      : 1800;
+
+    if (!digestValue) {
+      throw new Error(`Failed to retrieve X-RequestDigest from '${siteUrl}/_api/contextinfo'.`);
+    }
+
+    const ttlMs = Math.max(0, (timeoutSeconds - 30) * 1000);
+    this.formDigests.set(cacheKey, {
+      value: digestValue,
+      expiresAt: Date.now() + ttlMs
+    });
+
+    return digestValue;
   }
 
   private updateRequestForCloudType(options: AxiosRequestConfig, cloudType: CloudType): void {

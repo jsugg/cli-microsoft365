@@ -2124,4 +2124,74 @@ describe('Auth', () => {
     await assert.rejects(auth.updateConnection(connections[0] as any, 'Fabrikam'),
       new CommandError(`The connection name 'Fabrikam' is already in use.`));
   });
+
+  describe('FedAuth', () => {
+    afterEach(() => {
+      sinonUtil.restore([
+        fs.existsSync
+      ]);
+    });
+
+    it('reads valid FedAuth session file and filters out expired cookies', () => {
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        base: 'https://contoso.sharepoint.com/',
+        account: 'user@contoso.com',
+        'saved_at': 1700000000,
+        cookies: [
+          { name: 'FedAuth', value: 'fed-token', expires: -1 },
+          { name: 'rtFa', value: 'rtfa-token', expires: Math.floor(Date.now() / 1000) + 3600 },
+          { name: 'Expired', value: 'old', expires: 1000 }
+        ]
+      }));
+
+      const session = auth.readFedAuthSession('/tmp/sp-session.json');
+      assert.strictEqual(session.base, 'https://contoso.sharepoint.com');
+      assert.strictEqual(session.account, 'user@contoso.com');
+      assert.strictEqual(session.cookies.length, 2);
+      assert.strictEqual(auth.getFedAuthCookieHeader('/tmp/sp-session.json'), 'FedAuth=fed-token; rtFa=rtfa-token');
+    });
+
+    it('fails when FedAuth cookie is missing or expired', () => {
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        base: 'https://contoso.sharepoint.com',
+        cookies: [
+          { name: 'FedAuth', value: 'expired-token', expires: 1000 },
+          { name: 'rtFa', value: 'rtfa-token', expires: -1 }
+        ]
+      }));
+
+      assert.throws(() => auth.readFedAuthSession('/tmp/sp-session.json'), /has expired or is missing the FedAuth cookie/);
+    });
+
+    it('rejects non-SharePoint resources in ensureAccessToken', async () => {
+      auth.connection.authType = AuthType.FedAuth;
+      auth.connection.spoUrl = 'https://contoso.sharepoint.com';
+
+      await assert.rejects(
+        auth.ensureAccessToken('https://graph.microsoft.com', logger),
+        /only supports SharePoint REST API/
+      );
+    });
+
+    it('authenticates SharePoint resource via FedAuth session and updates connection metadata', async () => {
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        base: 'https://contoso.sharepoint.com/',
+        account: 'user@contoso.com',
+        cookies: [{ name: 'FedAuth', value: 'fed-token', expires: -1 }]
+      }));
+
+      auth.connection.authType = AuthType.FedAuth;
+      auth.connection.sessionFile = '/tmp/sp-session.json';
+
+      const token = await auth.ensureAccessToken('https://contoso.sharepoint.com', logger, true);
+      assert.strictEqual(token, '');
+      assert.strictEqual(auth.connection.active, true);
+      assert.strictEqual(auth.connection.spoUrl, 'https://contoso.sharepoint.com');
+      assert.strictEqual(auth.connection.identityName, 'user@contoso.com');
+      assert.strictEqual(auth.defaultResource, 'https://contoso.sharepoint.com');
+    });
+  });
 });

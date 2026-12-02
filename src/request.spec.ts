@@ -2,7 +2,7 @@ import assert from 'assert';
 import { ClientRequest } from 'http';
 import https from 'https';
 import sinon from 'sinon';
-import auth, { CloudType } from './Auth.js';
+import auth, { AuthType, CloudType } from './Auth.js';
 import { Logger } from './cli/Logger.js';
 import _request, { CliRequestOptions } from './request.js';
 import { sinonUtil } from './utils/sinonUtil.js';
@@ -641,5 +641,86 @@ describe('Request', () => {
       url: 'https://graph.microsoft.com/v1.0/me'
     });
     assert.strictEqual(url, 'https://graph.microsoft.us/v1.0/me');
+  });
+
+  describe('FedAuth', () => {
+    let originalAuthType: AuthType;
+    let originalSpoUrl: string | undefined;
+    let originalSessionFile: string | undefined;
+
+    beforeEach(() => {
+      originalAuthType = auth.connection.authType;
+      originalSpoUrl = auth.connection.spoUrl;
+      originalSessionFile = auth.connection.sessionFile;
+      auth.connection.authType = AuthType.FedAuth;
+      auth.connection.spoUrl = 'https://contoso.sharepoint.com';
+      auth.connection.sessionFile = '/tmp/sp-session.json';
+      _request.clearFormDigests();
+    });
+
+    afterEach(() => {
+      auth.connection.authType = originalAuthType;
+      auth.connection.spoUrl = originalSpoUrl;
+      auth.connection.sessionFile = originalSessionFile;
+      _request.clearFormDigests();
+      sinonUtil.restore([
+        auth.getFedAuthCookieHeader
+      ]);
+    });
+
+    it('sends Cookie header instead of Authorization on SharePoint GET requests', async () => {
+      sinon.stub(auth, 'getFedAuthCookieHeader').returns('FedAuth=abc; rtFa=def');
+      let capturedHeaders: any;
+      sinon.stub(_request as any, 'req').callsFake(async (opts: any) => {
+        capturedHeaders = opts.headers;
+        return { data: { Title: 'Contoso' } };
+      });
+
+      const res = await _request.get({
+        url: 'https://contoso.sharepoint.com/_api/web'
+      });
+
+      assert.deepStrictEqual(res, { Title: 'Contoso' });
+      assert.strictEqual(capturedHeaders.cookie, 'FedAuth=abc; rtFa=def');
+      assert.strictEqual(capturedHeaders.authorization, undefined);
+    });
+
+    it('fetches and caches X-RequestDigest from _api/contextinfo for write requests', async () => {
+      sinon.stub(auth, 'getFedAuthCookieHeader').returns('FedAuth=abc; rtFa=def');
+      const calls: any[] = [];
+      sinon.stub(_request as any, 'req').callsFake(async (opts: any) => {
+        calls.push(opts);
+        if (opts.url === 'https://contoso.sharepoint.com/sites/team/_api/contextinfo') {
+          return {
+            data: {
+              FormDigestValue: 'digest-123',
+              FormDigestTimeoutSeconds: 1800
+            }
+          };
+        }
+        return { data: { ok: true } };
+      });
+
+      await _request.post({
+        url: 'https://contoso.sharepoint.com/sites/team/_api/web/lists',
+        data: { Title: 'Demo' }
+      });
+      await _request.post({
+        url: 'https://contoso.sharepoint.com/sites/team/_api/web/lists',
+        data: { Title: 'Demo 2' }
+      });
+
+      assert.strictEqual(calls.length, 3);
+      assert.strictEqual(calls[0].url, 'https://contoso.sharepoint.com/sites/team/_api/contextinfo');
+      assert.strictEqual(calls[1].headers['X-RequestDigest'], 'digest-123');
+      assert.strictEqual(calls[2].headers['X-RequestDigest'], 'digest-123');
+    });
+
+    it('rejects non-SharePoint URLs when using FedAuth', async () => {
+      await assert.rejects(
+        _request.get({ url: 'https://graph.microsoft.com/v1.0/me' }),
+        /only supports SharePoint REST API/
+      );
+    });
   });
 });
