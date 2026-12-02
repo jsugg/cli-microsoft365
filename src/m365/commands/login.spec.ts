@@ -1097,6 +1097,7 @@ describe(commands.LOGIN, () => {
     }
     finally {
       sinonUtil.restore([
+        auth.restoreAuth,
         auth.clearConnectionInfo
       ]);
     }
@@ -1109,5 +1110,50 @@ describe(commands.LOGIN, () => {
       authType: 'secret'
     });
     assert.strictEqual(actual.success, false);
+  });
+
+  it('logs in to SharePoint using FedAuth cookie session without requiring appId', async () => {
+    sinon.stub(fs, 'existsSync').returns(true);
+    sinon.stub(auth, 'readFedAuthSession').returns({
+      base: 'https://contoso.sharepoint.com',
+      account: 'user@contoso.com',
+      cookies: [{ name: 'FedAuth', value: 'fed-token', expires: -1 }]
+    });
+    sinonUtil.restore(auth.ensureAccessToken);
+    sinon.stub(auth, 'ensureAccessToken').resolves('');
+
+    try {
+      await command.action(logger, {
+        options: commandOptionsSchema.parse({
+          authType: 'fedAuth',
+          sessionFile: '/tmp/sp-session.json'
+        })
+      });
+
+      assert.strictEqual(auth.connection.authType, AuthType.FedAuth);
+      assert.strictEqual(auth.connection.spoUrl, 'https://contoso.sharepoint.com');
+      assert.strictEqual(auth.connection.identityName, 'user@contoso.com');
+      assert.strictEqual(auth.connection.sessionFile, '/tmp/sp-session.json');
+    }
+    finally {
+      sinonUtil.restore([
+        fs.existsSync,
+        auth.readFedAuthSession
+      ]);
+    }
+  });
+
+  it('fails validation when sessionFile does not exist', () => {
+    sinon.stub(fs, 'existsSync').returns(false);
+    try {
+      const actual = commandOptionsSchema.safeParse({
+        authType: 'fedAuth',
+        sessionFile: '/nonexistent/sharepoint-session.json'
+      });
+      assert.strictEqual(actual.success, false);
+    }
+    finally {
+      sinonUtil.restore(fs.existsSync);
+    }
   });
 });

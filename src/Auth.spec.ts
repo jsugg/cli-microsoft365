@@ -2124,4 +2124,131 @@ describe('Auth', () => {
     await assert.rejects(auth.updateConnection(connections[0] as any, 'Fabrikam'),
       new CommandError(`The connection name 'Fabrikam' is already in use.`));
   });
+
+  describe('FedAuth', () => {
+    afterEach(() => {
+      sinonUtil.restore([
+        fs.existsSync
+      ]);
+    });
+
+    it('reads valid FedAuth session file and filters out expired cookies', () => {
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        base: 'https://contoso.sharepoint.com/',
+        account: 'user@contoso.com',
+        'saved_at': 1700000000,
+        cookies: [
+          { name: 'FedAuth', value: 'fed-token', expires: -1 },
+          { name: 'rtFa', value: 'rtfa-token', expires: Math.floor(Date.now() / 1000) + 3600 },
+          { name: 'Expired', value: 'old', expires: 1000 }
+        ]
+      }));
+
+      const session = auth.readFedAuthSession('/tmp/sp-session.json');
+      assert.strictEqual(session.base, 'https://contoso.sharepoint.com');
+      assert.strictEqual(session.account, 'user@contoso.com');
+      assert.strictEqual(session.cookies.length, 2);
+      assert.strictEqual(auth.getFedAuthCookieHeader('/tmp/sp-session.json'), 'FedAuth=fed-token; rtFa=rtfa-token');
+    });
+
+    it('fails when FedAuth cookie is missing or expired', () => {
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        base: 'https://contoso.sharepoint.com',
+        cookies: [
+          { name: 'FedAuth', value: 'expired-token', expires: 1000 },
+          { name: 'rtFa', value: 'rtfa-token', expires: -1 }
+        ]
+      }));
+
+      assert.throws(() => auth.readFedAuthSession('/tmp/sp-session.json'), /has expired or is missing the FedAuth cookie/);
+    });
+
+    it('rejects non-SharePoint resources in ensureAccessToken', async () => {
+      auth.connection.authType = AuthType.FedAuth;
+      auth.connection.spoUrl = 'https://contoso.sharepoint.com';
+
+      await assert.rejects(
+        auth.ensureAccessToken('https://graph.microsoft.com', logger),
+        /only supports SharePoint REST API/
+      );
+    });
+
+    it('rejects non-HTTPS SharePoint URLs and mismatched SharePoint origins', () => {
+      assert.strictEqual(Auth.isSharePointUrl('http://contoso.sharepoint.com/_api/web'), false);
+      assert.strictEqual(Auth.isSharePointUrl('http://contoso.sharepoint.com/_api/web', 'https://contoso.sharepoint.com'), false);
+      assert.strictEqual(Auth.isSharePointUrl('https://other.sharepoint.com/_api/web', 'https://contoso.sharepoint.com'), false);
+      assert.strictEqual(Auth.isSharePointUrl('https://contoso.sharepoint.com/_api/web', 'https://contoso.sharepoint.com'), true);
+    });
+
+    it('keeps separate connections for the same account across different tenants or session files', async () => {
+      sinonUtil.restore([
+        auth.storeConnectionInfo,
+        (auth as any).getAllConnectionsFromStorage
+      ]);
+      const storage = new Map<string, string>();
+      sinon.stub(auth, 'getConnectionStorage').returns({
+        get: async () => storage.get('active') || '',
+        set: async (v: string) => { storage.set('active', v); },
+        remove: async () => { storage.delete('active'); }
+      });
+      sinon.stub(auth, 'getAllConnectionsStorage').returns({
+        get: async () => storage.get('all') || '[]',
+        set: async (v: string) => { storage.set('all', v); },
+        remove: async () => { storage.delete('all'); }
+      });
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        base: 'https://tenant1.sharepoint.com',
+        account: 'user@contoso.com',
+        cookies: [{ name: 'FedAuth', value: 'fed-1', expires: -1 }]
+      }));
+
+      (auth as any)._allConnections = undefined;
+      auth.connection.authType = AuthType.FedAuth;
+      auth.connection.sessionFile = '/tmp/t1.json';
+      auth.connection.spoUrl = 'https://tenant1.sharepoint.com';
+      auth.connection.name = 'tenant1';
+      await auth.ensureAccessToken('https://tenant1.sharepoint.com', logger);
+
+      readFileSyncStub.returns(JSON.stringify({
+        base: 'https://tenant2.sharepoint.com',
+        account: 'user@contoso.com',
+        cookies: [{ name: 'FedAuth', value: 'fed-2', expires: -1 }]
+      }));
+      auth.connection.sessionFile = '/tmp/t2.json';
+      auth.connection.spoUrl = 'https://tenant2.sharepoint.com';
+      auth.connection.name = 'tenant2';
+      await auth.ensureAccessToken('https://tenant2.sharepoint.com', logger);
+
+      sinonUtil.restore([
+        auth.getConnectionStorage,
+        auth.getAllConnectionsStorage
+      ]);
+
+      const saved = JSON.parse(storage.get('all') || '[]');
+      assert.strictEqual(saved.length, 2);
+      assert.deepStrictEqual(saved.map((c: any) => c.name).sort(), ['tenant1', 'tenant2']);
+    });
+
+    it('authenticates SharePoint resource via FedAuth session and updates connection metadata', async () => {
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        base: 'https://contoso.sharepoint.com/',
+        account: 'user@contoso.com',
+        cookies: [{ name: 'FedAuth', value: 'fed-token', expires: -1 }]
+      }));
+
+      auth.connection.authType = AuthType.FedAuth;
+      auth.connection.sessionFile = '/tmp/sp-session.json';
+
+      const token = await auth.ensureAccessToken('https://contoso.sharepoint.com', logger, true);
+      assert.strictEqual(token, '');
+      assert.strictEqual(auth.connection.active, true);
+      assert.strictEqual(auth.connection.spoUrl, 'https://contoso.sharepoint.com');
+      assert.strictEqual(auth.connection.identityName, 'user@contoso.com');
+      assert.strictEqual(auth.defaultResource, 'https://contoso.sharepoint.com');
+    });
+  });
 });

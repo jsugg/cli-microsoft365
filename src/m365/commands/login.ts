@@ -1,6 +1,6 @@
 import fs from 'fs';
 import { z } from 'zod';
-import auth, { AccessToken, AuthType, CloudType } from '../../Auth.js';
+import auth, { AccessToken, Auth, AuthType, CloudType } from '../../Auth.js';
 import Command, {
   CommandError, globalOptionsZod
 } from '../../Command.js';
@@ -25,6 +25,11 @@ export const options = z.strictObject({
   appId: z.string().optional(),
   tenant: z.string().optional(),
   secret: z.string().optional().alias('s'),
+  sessionFile: z.string().optional()
+    .refine(filePath => !filePath || fs.existsSync(Auth.resolveSessionFilePath(filePath)), {
+      error: e => `Session file ${e.input} does not exist`
+    }),
+  url: z.string().optional(),
   connectionName: z.string()
     .refine(async name => !(await auth.getAllConnections()).some(c => c.name === name), {
       error: e => `Connection with name '${e.input}' already exists.`
@@ -53,7 +58,7 @@ class LoginCommand extends Command {
 
   public getRefinedSchema(schema: typeof options): z.ZodObject<any> | undefined {
     return schema
-      .refine(options => typeof options.appId !== 'undefined' || cli.getClientId() || options.authType === 'identity' || options.authType === 'federatedIdentity', {
+      .refine(options => typeof options.appId !== 'undefined' || cli.getClientId() || options.authType === 'identity' || options.authType === 'federatedIdentity' || options.authType === 'fedAuth', {
         error: `appId is required. TIP: use the "m365 setup" command to configure the default appId.`,
         path: ['appId'],
         params: {
@@ -173,6 +178,23 @@ class LoginCommand extends Command {
       return true;
     }
 
+    if (authType === AuthType.FedAuth) {
+      const targetSessionFile = Auth.resolveSessionFilePath(options.sessionFile);
+      if (targetSessionFile !== auth.connection.sessionFile) {
+        return true;
+      }
+      if (options.url && options.url.replace(/\/+$/, '') !== auth.connection.spoUrl) {
+        return true;
+      }
+      try {
+        auth.readFedAuthSession(targetSessionFile);
+        return false;
+      }
+      catch {
+        return true;
+      }
+    }
+
     const now: Date = new Date();
     const accessToken: AccessToken | undefined = auth.connection.accessTokens[auth.defaultResource];
 
@@ -253,6 +275,27 @@ class LoginCommand extends Command {
         auth.connection.authType = AuthType.Secret;
         auth.connection.secret = args.options.secret || cli.getConfig().get(settingsNames.clientSecret);
         break;
+      case 'fedAuth': {
+        auth.connection.authType = AuthType.FedAuth;
+        auth.connection.sessionFile = Auth.resolveSessionFilePath(args.options.sessionFile);
+        const session = auth.readFedAuthSession(auth.connection.sessionFile);
+        const spoUrl = (args.options.url || session.base || '').replace(/\/+$/, '');
+        if (!spoUrl) {
+          throw new CommandError('SharePoint URL could not be determined. Specify --url or ensure the session file contains a "base" URL.');
+        }
+        if (!Auth.isSharePointUrl(spoUrl)) {
+          throw new CommandError(`SharePoint URL '${spoUrl}' must be a valid HTTPS SharePoint URL.`);
+        }
+        auth.connection.spoUrl = spoUrl;
+        auth.connection.identityName = session.account || 'fedAuth';
+        auth.connection.identityId = Auth.buildFedAuthIdentityId(
+          auth.connection.identityName,
+          spoUrl,
+          auth.connection.sessionFile
+        );
+        auth.connection.name = args.options.connectionName || auth.connection.identityName;
+        break;
+      }
     }
 
     auth.connection.cloudType = args.options.cloud;

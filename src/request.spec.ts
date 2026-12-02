@@ -2,7 +2,7 @@ import assert from 'assert';
 import { ClientRequest } from 'http';
 import https from 'https';
 import sinon from 'sinon';
-import auth, { CloudType } from './Auth.js';
+import auth, { AuthType, CloudType } from './Auth.js';
 import { Logger } from './cli/Logger.js';
 import _request, { CliRequestOptions } from './request.js';
 import { sinonUtil } from './utils/sinonUtil.js';
@@ -641,5 +641,204 @@ describe('Request', () => {
       url: 'https://graph.microsoft.com/v1.0/me'
     });
     assert.strictEqual(url, 'https://graph.microsoft.us/v1.0/me');
+  });
+
+  describe('FedAuth', () => {
+    let originalAuthType: AuthType;
+    let originalSpoUrl: string | undefined;
+    let originalSessionFile: string | undefined;
+
+    beforeEach(() => {
+      originalAuthType = auth.connection.authType;
+      originalSpoUrl = auth.connection.spoUrl;
+      originalSessionFile = auth.connection.sessionFile;
+      auth.connection.authType = AuthType.FedAuth;
+      auth.connection.spoUrl = 'https://contoso.sharepoint.com';
+      auth.connection.sessionFile = '/tmp/sp-session.json';
+      _request.clearFormDigests();
+    });
+
+    afterEach(() => {
+      auth.connection.authType = originalAuthType;
+      auth.connection.spoUrl = originalSpoUrl;
+      auth.connection.sessionFile = originalSessionFile;
+      _request.clearFormDigests();
+      sinonUtil.restore([
+        auth.getFedAuthCookieHeader
+      ]);
+    });
+
+    it('sends Cookie header instead of Authorization on SharePoint GET requests', async () => {
+      sinon.stub(auth, 'getFedAuthCookieHeader').returns('FedAuth=abc; rtFa=def');
+      let capturedHeaders: any;
+      sinon.stub(_request as any, 'req').callsFake(async (opts: any) => {
+        capturedHeaders = opts.headers;
+        return { data: { Title: 'Contoso' } };
+      });
+
+      const res = await _request.get({
+        url: 'https://contoso.sharepoint.com/_api/web'
+      });
+
+      assert.deepStrictEqual(res, { Title: 'Contoso' });
+      assert.strictEqual(capturedHeaders.cookie, 'FedAuth=abc; rtFa=def');
+      assert.strictEqual(capturedHeaders.authorization, undefined);
+    });
+
+    it('fetches and caches X-RequestDigest from _api/contextinfo for write requests', async () => {
+      sinon.stub(auth, 'getFedAuthCookieHeader').returns('FedAuth=abc; rtFa=def');
+      const calls: any[] = [];
+      sinon.stub(_request as any, 'req').callsFake(async (opts: any) => {
+        calls.push(opts);
+        if (opts.url === 'https://contoso.sharepoint.com/sites/team/_api/contextinfo') {
+          return {
+            data: {
+              FormDigestValue: 'digest-123',
+              FormDigestTimeoutSeconds: 1800
+            }
+          };
+        }
+        return { data: { ok: true } };
+      });
+
+      await _request.post({
+        url: 'https://contoso.sharepoint.com/sites/team/_api/web/lists',
+        data: { Title: 'Demo' }
+      });
+      await _request.post({
+        url: 'https://contoso.sharepoint.com/sites/team/_api/web/lists',
+        data: { Title: 'Demo 2' }
+      });
+
+      assert.strictEqual(calls.length, 3);
+      assert.strictEqual(calls[0].url, 'https://contoso.sharepoint.com/sites/team/_api/contextinfo');
+      assert.strictEqual(calls[1].headers['X-RequestDigest'], 'digest-123');
+      assert.strictEqual(calls[2].headers['X-RequestDigest'], 'digest-123');
+    });
+
+    it('rejects non-SharePoint URLs when using FedAuth', async () => {
+      await assert.rejects(
+        _request.get({ url: 'https://graph.microsoft.com/v1.0/me' }),
+        /only supports HTTPS SharePoint REST API/
+      );
+    });
+
+    it('rejects outside destination URL even when x-resource points to SharePoint', async () => {
+      const reqStub = sinon.stub(_request as any, 'req').resolves({ data: {} });
+      await assert.rejects(
+        _request.get({
+          url: 'https://outside.example/collect',
+          headers: { 'x-resource': 'https://contoso.sharepoint.com' }
+        }),
+        /only supports HTTPS SharePoint REST API/
+      );
+      assert.strictEqual(reqStub.called, false);
+    });
+
+    it('rejects plaintext HTTP SharePoint URLs when using FedAuth', async () => {
+      const reqStub = sinon.stub(_request as any, 'req').resolves({ data: {} });
+      await assert.rejects(
+        _request.get({ url: 'http://contoso.sharepoint.com/_api/web' }),
+        /only supports HTTPS SharePoint REST API/
+      );
+      assert.strictEqual(reqStub.called, false);
+    });
+
+    it('invalidates cached X-RequestDigest when session cookies change', async () => {
+      let currentCookies = 'FedAuth=user1; rtFa=r1';
+      sinon.stub(auth, 'getFedAuthCookieHeader').callsFake(() => currentCookies);
+      let digestCounter = 0;
+      const digestsSent: string[] = [];
+      sinon.stub(_request as any, 'req').callsFake(async (opts: any) => {
+        if (opts.url === 'https://contoso.sharepoint.com/sites/team/_api/contextinfo') {
+          digestCounter++;
+          return {
+            data: {
+              FormDigestValue: `digest-${digestCounter}`,
+              FormDigestTimeoutSeconds: 1800
+            }
+          };
+        }
+        digestsSent.push(opts.headers['X-RequestDigest']);
+        return { data: { ok: true } };
+      });
+
+      await _request.post({ url: 'https://contoso.sharepoint.com/sites/team/_api/web/lists', data: {} });
+      currentCookies = 'FedAuth=user2; rtFa=r2';
+      await _request.post({ url: 'https://contoso.sharepoint.com/sites/team/_api/web/lists', data: {} });
+
+      assert.strictEqual(digestCounter, 2);
+      assert.deepStrictEqual(digestsSent, ['digest-1', 'digest-2']);
+    });
+
+    it('refreshes auto-injected X-RequestDigest on 429 retry when session cookies change while preserving caller-supplied digests', async () => {
+      sinon.stub(timersUtil, 'setTimeout').resolves();
+      let currentCookies = 'FedAuth=old; rtFa=r1';
+      sinon.stub(auth, 'getFedAuthCookieHeader').callsFake(() => currentCookies);
+      let digestCalls = 0;
+      let postAttempts = 0;
+      const sent: Array<{ cookie: string; digest: string }> = [];
+
+      sinon.stub(_request as any, 'req').callsFake(async (opts: any) => {
+        if (opts.url === 'https://contoso.sharepoint.com/sites/team/_api/contextinfo') {
+          digestCalls++;
+          return {
+            data: {
+              FormDigestValue: `digest-${digestCalls}`,
+              FormDigestTimeoutSeconds: 1800
+            }
+          };
+        }
+        postAttempts++;
+        sent.push({ cookie: opts.headers.cookie, digest: opts.headers['X-RequestDigest'] });
+        if (postAttempts === 1) {
+          currentCookies = 'FedAuth=new; rtFa=r2';
+          throw { response: { status: 429, headers: { 'retry-after': '1' } } };
+        }
+        return { data: { ok: true } };
+      });
+
+      await _request.post({ url: 'https://contoso.sharepoint.com/sites/team/_api/web/lists', data: {} });
+
+      assert.strictEqual(digestCalls, 2);
+      assert.deepStrictEqual(sent, [
+        { cookie: 'FedAuth=old; rtFa=r1', digest: 'digest-1' },
+        { cookie: 'FedAuth=new; rtFa=r2', digest: 'digest-2' }
+      ]);
+
+      // Caller-supplied digest must be preserved across retries
+      postAttempts = 0;
+      const callerSent: string[] = [];
+      sinonUtil.restore((_request as any).req);
+      sinon.stub(_request as any, 'req').callsFake(async (opts: any) => {
+        postAttempts++;
+        callerSent.push(opts.headers['X-RequestDigest']);
+        if (postAttempts === 1) {
+          currentCookies = 'FedAuth=newest; rtFa=r3';
+          throw { response: { status: 503, headers: { 'retry-after': '1' } } };
+        }
+        return { data: { ok: true } };
+      });
+
+      await _request.post({
+        url: 'https://contoso.sharepoint.com/sites/team/_api/web/lists',
+        headers: { 'X-RequestDigest': 'caller-digest' },
+        data: {}
+      });
+
+      assert.deepStrictEqual(callerSent, ['caller-digest', 'caller-digest']);
+    });
+
+    it('redacts cookie and set-cookie headers in debug output', () => {
+      const sanitized = (_request as any).sanitizeDebugHeaders({
+        Cookie: 'FedAuth=secret; rtFa=secret',
+        'Set-Cookie': ['FedAuth=fresh; HttpOnly'],
+        accept: 'application/json'
+      });
+
+      assert.strictEqual(sanitized.Cookie, '[REDACTED]');
+      assert.strictEqual(sanitized['Set-Cookie'], '[REDACTED]');
+      assert.strictEqual(sanitized.accept, 'application/json');
+    });
   });
 });

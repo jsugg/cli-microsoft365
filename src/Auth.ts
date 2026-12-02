@@ -2,7 +2,10 @@ import { AzureCloudInstance, DeviceCodeResponse } from '@azure/msal-common';
 import * as Msal from '@azure/msal-node';
 import assert from 'assert';
 import type clipboard from 'clipboardy';
+import fs from 'fs';
 import type NodeForge from 'node-forge';
+import os from 'os';
+import path from 'path';
 import type { AuthServer } from './AuthServer.js';
 import { CommandError } from './Command.js';
 import { FileTokenStorage } from './auth/FileTokenStorage.js';
@@ -24,6 +27,19 @@ interface Hash<TValue> {
 export interface AccessToken {
   expiresOn: Date | string | null;
   accessToken: string;
+}
+
+export interface FedAuthSessionCookie {
+  name: string;
+  value: string;
+  expires?: number | null;
+}
+
+export interface FedAuthSessionFile {
+  base?: string;
+  account?: string;
+  saved_at?: number;
+  cookies: FedAuthSessionCookie[];
 }
 
 export interface InteractiveAuthorizationCodeResponse {
@@ -68,6 +84,8 @@ export class Connection {
   spoUrl?: string;
   // SharePoint tenantId used to execute CSOM requests
   spoTenantId?: string;
+  // Path to the FedAuth cookie session JSON file (used with AuthType.FedAuth)
+  sessionFile?: string;
   // ID of the Microsoft Entra ID app used to authenticate
   appId?: string;
   // ID of the tenant where the Microsoft Entra app is registered; common if multi-tenant
@@ -95,6 +113,7 @@ export class Connection {
     this.thumbprint = undefined;
     this.spoUrl = undefined;
     this.spoTenantId = undefined;
+    this.sessionFile = undefined;
     this.appId = cli.getClientId();
     this.tenant = cli.getTenant();
   }
@@ -107,7 +126,8 @@ export enum AuthType {
   Identity = 'identity',
   FederatedIdentity = 'federatedIdentity',
   Browser = 'browser',
-  Secret = 'secret'
+  Secret = 'secret',
+  FedAuth = 'fedAuth'
 }
 
 export enum CertificateType {
@@ -145,7 +165,130 @@ export class Auth {
   }
 
   public get defaultResource(): string {
+    if (this._connection.authType === AuthType.FedAuth && this._connection.spoUrl) {
+      return this._connection.spoUrl;
+    }
     return Auth.getEndpointForResource('https://graph.microsoft.com', this._connection.cloudType);
+  }
+
+  public static defaultFedAuthSessionFile(): string {
+    const xdgConfigHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+    return path.join(xdgConfigHome, 'insights', 'sharepoint-session.json');
+  }
+
+  public static resolveSessionFilePath(sessionFile?: string): string {
+    const rawPath = sessionFile || Auth.defaultFedAuthSessionFile();
+    if (rawPath === '~') {
+      return os.homedir();
+    }
+    if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+      return path.join(os.homedir(), rawPath.slice(2));
+    }
+    return path.resolve(rawPath);
+  }
+
+  public static isSharePointUrl(url: string, spoUrl?: string): boolean {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    }
+    catch {
+      return false;
+    }
+
+    if (parsed.protocol !== 'https:') {
+      return false;
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === 'graph.microsoft.com' ||
+      hostname === 'graph.microsoft.us' ||
+      hostname === 'dod-graph.microsoft.us' ||
+      hostname === 'microsoftgraph.chinacloudapi.cn') {
+      return false;
+    }
+
+    if (spoUrl) {
+      try {
+        const parsedSpo = new URL(spoUrl);
+        if (parsedSpo.protocol !== 'https:') {
+          return false;
+        }
+        return parsed.origin.toLowerCase() === parsedSpo.origin.toLowerCase();
+      }
+      catch {
+        return false;
+      }
+    }
+
+    return hostname.endsWith('.sharepoint.com') ||
+      hostname.endsWith('.sharepoint.us') ||
+      hostname.endsWith('.sharepoint.cn') ||
+      hostname.endsWith('.sharepoint-df.ms') ||
+      hostname.endsWith('.sharepoint.de');
+  }
+
+  public static buildFedAuthIdentityId(account: string, spoUrl?: string, sessionFile?: string): string {
+    const origin = spoUrl ? spoUrl.replace(/\/+$/, '').toLowerCase() : '';
+    const resolvedFile = sessionFile ? Auth.resolveSessionFilePath(sessionFile) : '';
+    return `fedAuth:${account}|${origin}|${resolvedFile}`;
+  }
+
+  public readFedAuthSession(sessionFile?: string): FedAuthSessionFile {
+    const filePath = Auth.resolveSessionFilePath(sessionFile || this.connection.sessionFile);
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`SharePoint session file '${filePath}' does not exist.`);
+    }
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    }
+    catch {
+      throw new Error(`Invalid SharePoint session file '${filePath}': failed to parse JSON.`);
+    }
+
+    if (!parsed || !Array.isArray(parsed.cookies)) {
+      throw new Error(`Invalid SharePoint session file '${filePath}': expected a "cookies" array.`);
+    }
+
+    const nowSeconds = Date.now() / 1000;
+    const validCookies: FedAuthSessionCookie[] = [];
+
+    for (const row of parsed.cookies) {
+      if (!row || typeof row !== 'object' || typeof row.name !== 'string' || typeof row.value !== 'string') {
+        throw new Error(`Invalid SharePoint session file '${filePath}': each cookie must have string "name" and "value".`);
+      }
+      if (/[\r\n;=]/.test(row.name) || /[\r\n;]/.test(row.value)) {
+        throw new Error(`Invalid SharePoint session file '${filePath}': cookie contains illegal header characters.`);
+      }
+      if (row.expires !== undefined && row.expires !== null && typeof row.expires !== 'number') {
+        throw new Error(`Invalid SharePoint session file '${filePath}': cookie "expires" must be a number.`);
+      }
+      if (!row.expires || row.expires < 0 || row.expires > nowSeconds) {
+        validCookies.push({
+          name: row.name,
+          value: row.value,
+          expires: row.expires
+        });
+      }
+    }
+
+    if (validCookies.length === 0 || !validCookies.some(c => c.name === 'FedAuth')) {
+      throw new Error(`SharePoint session in '${filePath}' has expired or is missing the FedAuth cookie. Please refresh your SharePoint session.`);
+    }
+
+    return {
+      base: typeof parsed.base === 'string' ? parsed.base.replace(/\/+$/, '') : undefined,
+      account: typeof parsed.account === 'string' ? parsed.account : undefined,
+      saved_at: typeof parsed.saved_at === 'number' ? parsed.saved_at : undefined,
+      cookies: validCookies
+    };
+  }
+
+  public getFedAuthCookieHeader(sessionFile?: string): string {
+    const session = this.readFedAuthSession(sessionFile);
+    return session.cookies.map(c => `${c.name}=${c.value}`).join('; ');
   }
 
   constructor() {
@@ -195,6 +338,43 @@ export class Auth {
   }
 
   public async ensureAccessToken(resource: string, logger: Logger, debug: boolean = false, fetchNew: boolean = false): Promise<string> {
+    if (this.connection.authType === AuthType.FedAuth) {
+      if (!Auth.isSharePointUrl(resource, this.connection.spoUrl)) {
+        throw new Error(`Authentication type 'fedAuth' only supports SharePoint REST API (/_api/...) requests and cannot be used with '${resource}'.`);
+      }
+
+      const sessionFile = Auth.resolveSessionFilePath(this.connection.sessionFile);
+      const session = this.readFedAuthSession(sessionFile);
+
+      this.connection.sessionFile = sessionFile;
+      if (!this.connection.spoUrl && session.base) {
+        this.connection.spoUrl = session.base;
+      }
+      this.connection.active = true;
+      this.connection.identityName = session.account || this.connection.identityName || 'fedAuth';
+      this.connection.identityId = Auth.buildFedAuthIdentityId(
+        this.connection.identityName,
+        this.connection.spoUrl,
+        sessionFile
+      );
+      this.connection.name = this.connection.name || this.connection.identityName;
+
+      if (debug) {
+        await logger.logToStderr(`Using FedAuth cookie session from '${sessionFile}' for '${resource}'.`);
+      }
+
+      try {
+        await this.storeConnectionInfo();
+      }
+      catch (ex: any) {
+        if (debug) {
+          await logger.logToStderr(new CommandError(ex));
+        }
+      }
+
+      return '';
+    }
+
     const now: Date = new Date();
     const accessToken: AccessToken | undefined = this.connection.accessTokens[resource];
     const expiresOn: Date = accessToken && accessToken.expiresOn ?
