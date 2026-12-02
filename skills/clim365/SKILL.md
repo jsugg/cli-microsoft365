@@ -76,7 +76,7 @@ m365 app permission add --appId <appId> --applicationPermissions "https://graph.
 
 ### Export a Power Automate flow
 ```sh
-m365 flow export --environmentName <env> --id <flowId>
+m365 flow export --environmentName <env> --name <flowId>
 ```
 
 ### Manage Teams
@@ -91,4 +91,6 @@ All commands support: `--output` (csv, json, md, text, none), `--query` (JMESPat
 
 ## Authentication
 
-Before running commands, the user must be logged in: `m365 login`. The CLI supports device code, certificate, secret, managed identity, and browser-based auth.
+Before running commands, the user must be logged in: `m365 login`. The CLI supports device code, certificate, secret, managed identity, browser-based auth, and `fedAuth` cookie auth (`m365 login --authType fedAuth [--sessionFile <path>] [--url <spoUrl>]`).
+
+When using `fedAuth`, the default session file is `~/.config/insights/sharepoint-session.json`, no `--appId` is required, and only SharePoint REST API (`spo`) commands are supported (not Microsoft Graph, Entra, Teams, or Outlook).

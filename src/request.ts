@@ -41,13 +41,7 @@ class Request {
           }
           const filtered = formatting.filterObject(config, properties);
           if (filtered.headers) {
-            const sanitizedHeaders: Record<string, any> = { ...filtered.headers };
-            for (const key of Object.keys(sanitizedHeaders)) {
-              if (key.toLowerCase() === 'cookie') {
-                sanitizedHeaders[key] = '[REDACTED]';
-              }
-            }
-            filtered.headers = sanitizedHeaders;
+            filtered.headers = this.sanitizeDebugHeaders(filtered.headers);
           }
           await this._logger.logToStderr(JSON.stringify(filtered, null, 2));
         }
@@ -55,7 +49,7 @@ class Request {
       });
       // since we're stubbing requests, response interceptor is never called in
       // tests, so let's exclude it from coverage
-      /* c8 ignore next 26 */
+      /* c8 ignore next 32 */
       this.req.interceptors.response.use(async (response: AxiosResponse): Promise<AxiosResponse> => {
         if (this._logger) {
           await this._logger.logToStderr('Response:');
@@ -64,9 +58,13 @@ class Request {
             response.headers['content-type'].toString().indexOf('json') > -1) {
             properties.push('data');
           }
+          const filtered = formatting.filterObject(response, properties);
+          if (filtered.headers) {
+            filtered.headers = this.sanitizeDebugHeaders(filtered.headers);
+          }
           await this._logger.logToStderr(JSON.stringify({
             url: response.config.url,
-            ...formatting.filterObject(response, properties)
+            ...filtered
           }, null, 2));
         }
         return response;
@@ -74,9 +72,13 @@ class Request {
         if (this._logger) {
           const properties: string[] = ['status', 'statusText', 'headers'];
           await this._logger.logToStderr('Request error:');
+          const filtered = formatting.filterObject(error.response, properties);
+          if (filtered?.headers) {
+            filtered.headers = this.sanitizeDebugHeaders(filtered.headers);
+          }
           await this._logger.logToStderr(JSON.stringify({
             url: error.config?.url,
-            ...formatting.filterObject(error.response, properties),
+            ...filtered,
             error: (error as any).error
           }, null, 2));
         }
@@ -259,6 +261,17 @@ class Request {
 
       throw error;
     }
+  }
+
+  private sanitizeDebugHeaders(headers: Record<string, any>): Record<string, any> {
+    const sanitized: Record<string, any> = { ...headers };
+    for (const key of Object.keys(sanitized)) {
+      const lower = key.toLowerCase();
+      if (lower === 'cookie' || lower === 'set-cookie') {
+        sanitized[key] = '[REDACTED]';
+      }
+    }
+    return sanitized;
   }
 
   private hasHeader(headers: Record<string, any>, name: string): boolean {

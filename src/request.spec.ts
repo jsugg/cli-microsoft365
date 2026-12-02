@@ -722,5 +722,17 @@ describe('Request', () => {
         /only supports SharePoint REST API/
       );
     });
+
+    it('redacts cookie and set-cookie headers in debug output', () => {
+      const sanitized = (_request as any).sanitizeDebugHeaders({
+        Cookie: 'FedAuth=secret; rtFa=secret',
+        'Set-Cookie': ['FedAuth=fresh; HttpOnly'],
+        accept: 'application/json'
+      });
+
+      assert.strictEqual(sanitized.Cookie, '[REDACTED]');
+      assert.strictEqual(sanitized['Set-Cookie'], '[REDACTED]');
+      assert.strictEqual(sanitized.accept, 'application/json');
+    });
   });
 });
