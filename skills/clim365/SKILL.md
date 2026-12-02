@@ -91,6 +91,25 @@ All commands support: `--output` (csv, json, md, text, none), `--query` (JMESPat
 
 ## Authentication
 
-Before running commands, the user must be logged in: `m365 login`. The CLI supports device code, certificate, secret, managed identity, browser-based auth, and `fedAuth` cookie auth (`m365 login --authType fedAuth [--sessionFile <path>] [--url <spoUrl>]`).
+Before running commands, the user must be logged in (`m365 status` checks current state). Multiple accounts can be saved with `--connectionName <name>` and switched via `m365 connection list` / `m365 connection use --name <name>`.
 
-When using `fedAuth`, the default session file is `~/.config/insights/sharepoint-session.json`, no `--appId` is required, and only SharePoint REST API (`spo`) commands are supported (not Microsoft Graph, Entra, Teams, or Outlook).
+| `--authType` | MFA support | Requires `--appId` | Best for |
+| --- | --- | --- | --- |
+| `deviceCode` *(default)* | Yes | Yes | Interactive login on headless/SSH machines (approve MFA on phone/browser). |
+| `browser` | Yes | Yes | Interactive browser sign-in on local desktop. |
+| `fedAuth` | Yes (via browser session) | No | SharePoint REST API (`spo`) using `FedAuth`/`rtFa` cookies from a session JSON file. |
+| `password` | No | Yes | Non-interactive accounts without MFA. |
+| `certificate` | N/A (app-only) | Yes | Unattended automation with an Entra app + certificate. |
+| `secret` | N/A (app-only) | Yes | Unattended Graph/Entra automation (not supported by SharePoint). |
+| `identity` | N/A (Azure MSI) | No | Azure VM / Functions / Cloud Shell managed identity. |
+| `federatedIdentity` | N/A (CI OIDC) | Yes | GitHub Actions, Azure DevOps, GitLab CI. |
+
+### `fedAuth` cookie authentication (SharePoint REST only)
+
+```sh
+m365 login --authType fedAuth [--sessionFile <path>] [--url <spoUrl>] [--connectionName <name>]
+```
+
+- Default `--sessionFile`: `~/.config/insights/sharepoint-session.json` (JSON format: `{ "base": "https://<tenant>.sharepoint.com", "account": "<user>", "saved_at": <epoch>, "cookies": [{ "name": "FedAuth", "value": "...", "expires": <epoch|-1> }, ...] }`).
+- No `--appId` is required. Only SharePoint REST API (`spo` / `/_api/...`) requests are supported — Microsoft Graph, Entra, Teams, and Outlook commands will be rejected.
+- If a session file is missing or expired, capture a fresh `FedAuth` + `rtFa` cookie set by signing into `https://<tenant>.sharepoint.com/` in a browser (completing Microsoft Authenticator / MFA there) and writing the cookies to the session file (`chmod 600`).
