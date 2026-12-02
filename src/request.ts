@@ -17,6 +17,7 @@ class Request {
   private _logger?: Logger;
   private _debug: boolean = false;
   private formDigests: Map<string, { value: string; expiresAt: number }> = new Map();
+  private autoDigestOptions: WeakSet<object> = new WeakSet();
 
   public clearFormDigests(): void {
     this.formDigests.clear();
@@ -206,9 +207,11 @@ class Request {
         const isWriteMethod = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'MERGE' || method === 'DELETE';
         const isContextInfoRequest = /\/_api\/contextinfo(\?|$)/i.test(options.url || '');
 
-        if (isWriteMethod && !isContextInfoRequest && !this.hasHeader(options.headers, 'x-requestdigest')) {
+        const hasCallerDigest = this.hasHeader(options.headers, 'x-requestdigest') && !this.autoDigestOptions.has(options);
+        if (isWriteMethod && !isContextInfoRequest && !hasCallerDigest) {
           const siteUrl = this.getSiteUrlForContextInfo(options.url!);
           options.headers['X-RequestDigest'] = await this.getFedAuthRequestDigest(siteUrl, cookieHeader);
+          this.autoDigestOptions.add(options);
         }
       }
       else {

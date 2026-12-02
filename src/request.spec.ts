@@ -771,6 +771,64 @@ describe('Request', () => {
       assert.deepStrictEqual(digestsSent, ['digest-1', 'digest-2']);
     });
 
+    it('refreshes auto-injected X-RequestDigest on 429 retry when session cookies change while preserving caller-supplied digests', async () => {
+      sinon.stub(timersUtil, 'setTimeout').resolves();
+      let currentCookies = 'FedAuth=old; rtFa=r1';
+      sinon.stub(auth, 'getFedAuthCookieHeader').callsFake(() => currentCookies);
+      let digestCalls = 0;
+      let postAttempts = 0;
+      const sent: Array<{ cookie: string; digest: string }> = [];
+
+      sinon.stub(_request as any, 'req').callsFake(async (opts: any) => {
+        if (opts.url === 'https://contoso.sharepoint.com/sites/team/_api/contextinfo') {
+          digestCalls++;
+          return {
+            data: {
+              FormDigestValue: `digest-${digestCalls}`,
+              FormDigestTimeoutSeconds: 1800
+            }
+          };
+        }
+        postAttempts++;
+        sent.push({ cookie: opts.headers.cookie, digest: opts.headers['X-RequestDigest'] });
+        if (postAttempts === 1) {
+          currentCookies = 'FedAuth=new; rtFa=r2';
+          throw { response: { status: 429, headers: { 'retry-after': '1' } } };
+        }
+        return { data: { ok: true } };
+      });
+
+      await _request.post({ url: 'https://contoso.sharepoint.com/sites/team/_api/web/lists', data: {} });
+
+      assert.strictEqual(digestCalls, 2);
+      assert.deepStrictEqual(sent, [
+        { cookie: 'FedAuth=old; rtFa=r1', digest: 'digest-1' },
+        { cookie: 'FedAuth=new; rtFa=r2', digest: 'digest-2' }
+      ]);
+
+      // Caller-supplied digest must be preserved across retries
+      postAttempts = 0;
+      const callerSent: string[] = [];
+      sinonUtil.restore((_request as any).req);
+      sinon.stub(_request as any, 'req').callsFake(async (opts: any) => {
+        postAttempts++;
+        callerSent.push(opts.headers['X-RequestDigest']);
+        if (postAttempts === 1) {
+          currentCookies = 'FedAuth=newest; rtFa=r3';
+          throw { response: { status: 503, headers: { 'retry-after': '1' } } };
+        }
+        return { data: { ok: true } };
+      });
+
+      await _request.post({
+        url: 'https://contoso.sharepoint.com/sites/team/_api/web/lists',
+        headers: { 'X-RequestDigest': 'caller-digest' },
+        data: {}
+      });
+
+      assert.deepStrictEqual(callerSent, ['caller-digest', 'caller-digest']);
+    });
+
     it('redacts cookie and set-cookie headers in debug output', () => {
       const sanitized = (_request as any).sanitizeDebugHeaders({
         Cookie: 'FedAuth=secret; rtFa=secret',
