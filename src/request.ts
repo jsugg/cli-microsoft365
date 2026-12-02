@@ -1,4 +1,5 @@
 import Axios, { AxiosError, AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios';
+import crypto from 'crypto';
 import { Stream } from 'stream';
 import auth, { Auth, AuthType, CloudType } from './Auth.js';
 import { Logger } from './cli/Logger.js';
@@ -183,9 +184,13 @@ class Request {
       const isAnonymous = Boolean(options.headers && options.headers['x-anonymous']);
 
       if (!isAnonymous && auth.connection.authType === AuthType.FedAuth) {
-        const targetUrl = (options.headers && options.headers['x-resource'] ? options.headers['x-resource'] : options.url) as string;
-        if (!Auth.isSharePointUrl(targetUrl, auth.connection.spoUrl)) {
-          throw new Error(`Authentication type 'fedAuth' only supports SharePoint REST API (/_api/...) requests and cannot be used with '${targetUrl}'.`);
+        const requestUrl = options.url as string;
+        const resourceUrl = options.headers && options.headers['x-resource'] ? options.headers['x-resource'] as string : undefined;
+        if (!Auth.isSharePointUrl(requestUrl, auth.connection.spoUrl)) {
+          throw new Error(`Authentication type 'fedAuth' only supports HTTPS SharePoint REST API (/_api/...) requests to the authenticated SharePoint origin and cannot be used with '${requestUrl}'.`);
+        }
+        if (resourceUrl && !Auth.isSharePointUrl(resourceUrl, auth.connection.spoUrl)) {
+          throw new Error(`Authentication type 'fedAuth' only supports HTTPS SharePoint REST API (/_api/...) requests to the authenticated SharePoint origin and cannot be used with '${resourceUrl}'.`);
         }
 
         const cookieHeader = auth.getFedAuthCookieHeader();
@@ -289,7 +294,8 @@ class Request {
   }
 
   private async getFedAuthRequestDigest(siteUrl: string, cookieHeader: string): Promise<string> {
-    const cacheKey = `${siteUrl.toLowerCase()}|${auth.connection.sessionFile || ''}`;
+    const cookieFingerprint = crypto.createHash('sha256').update(cookieHeader).digest('hex');
+    const cacheKey = `${siteUrl.toLowerCase()}|${auth.connection.sessionFile || ''}|${cookieFingerprint}`;
     const cached = this.formDigests.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.value;

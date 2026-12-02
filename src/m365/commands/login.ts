@@ -283,9 +283,16 @@ class LoginCommand extends Command {
         if (!spoUrl) {
           throw new CommandError('SharePoint URL could not be determined. Specify --url or ensure the session file contains a "base" URL.');
         }
+        if (!Auth.isSharePointUrl(spoUrl)) {
+          throw new CommandError(`SharePoint URL '${spoUrl}' must be a valid HTTPS SharePoint URL.`);
+        }
         auth.connection.spoUrl = spoUrl;
         auth.connection.identityName = session.account || 'fedAuth';
-        auth.connection.identityId = auth.connection.identityName;
+        auth.connection.identityId = Auth.buildFedAuthIdentityId(
+          auth.connection.identityName,
+          spoUrl,
+          auth.connection.sessionFile
+        );
         auth.connection.name = args.options.connectionName || auth.connection.identityName;
         break;
       }

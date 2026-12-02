@@ -196,6 +196,10 @@ export class Auth {
       return false;
     }
 
+    if (parsed.protocol !== 'https:') {
+      return false;
+    }
+
     const hostname = parsed.hostname.toLowerCase();
     if (hostname === 'graph.microsoft.com' ||
       hostname === 'graph.microsoft.us' ||
@@ -207,12 +211,13 @@ export class Auth {
     if (spoUrl) {
       try {
         const parsedSpo = new URL(spoUrl);
-        if (parsed.origin.toLowerCase() === parsedSpo.origin.toLowerCase()) {
-          return true;
+        if (parsedSpo.protocol !== 'https:') {
+          return false;
         }
+        return parsed.origin.toLowerCase() === parsedSpo.origin.toLowerCase();
       }
       catch {
-        // Ignore invalid spoUrl and fall back to hostname suffix check
+        return false;
       }
     }
 
@@ -221,6 +226,12 @@ export class Auth {
       hostname.endsWith('.sharepoint.cn') ||
       hostname.endsWith('.sharepoint-df.ms') ||
       hostname.endsWith('.sharepoint.de');
+  }
+
+  public static buildFedAuthIdentityId(account: string, spoUrl?: string, sessionFile?: string): string {
+    const origin = spoUrl ? spoUrl.replace(/\/+$/, '').toLowerCase() : '';
+    const resolvedFile = sessionFile ? Auth.resolveSessionFilePath(sessionFile) : '';
+    return `fedAuth:${account}|${origin}|${resolvedFile}`;
   }
 
   public readFedAuthSession(sessionFile?: string): FedAuthSessionFile {
@@ -341,7 +352,11 @@ export class Auth {
       }
       this.connection.active = true;
       this.connection.identityName = session.account || this.connection.identityName || 'fedAuth';
-      this.connection.identityId = this.connection.identityId || this.connection.identityName;
+      this.connection.identityId = Auth.buildFedAuthIdentityId(
+        this.connection.identityName,
+        this.connection.spoUrl,
+        sessionFile
+      );
       this.connection.name = this.connection.name || this.connection.identityName;
 
       if (debug) {
