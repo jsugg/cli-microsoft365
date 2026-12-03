@@ -103,6 +103,18 @@ Before running commands, the user must be logged in (`m365 status` checks curren
 | `secret` | N/A (app-only) | Yes | Unattended Graph/Entra automation (not supported by SharePoint). |
 | `identity` | N/A (Azure MSI) | No | Azure VM / Functions / Cloud Shell managed identity. |
 | `federatedIdentity` | N/A (CI OIDC) | Yes | GitHub Actions, Azure DevOps, GitLab CI. |
+| `accessToken` | Yes (token obtained elsewhere) | No | Delegated Graph calls (e.g. Teams chats) with a short-lived token from a session JSON file. |
+
+### `accessToken` session authentication (Graph, no app registration)
+
+```sh
+m365 login --authType accessToken [--sessionFile <path>] [--connectionName <name>]
+```
+
+- Default `--sessionFile`: `~/.config/m365/access-token-session.json` (`{ "account": "<user>", "tokens": [{ "resource": "https://graph.microsoft.com", "accessToken": "...", "expiresOn": <epoch|ISO> }] }`, mode 600).
+- Graph Explorer (`https://developer.microsoft.com/graph/graph-explorer`) shows a signed-in user's delegated Graph token on its "Access token" tab. With a browser session signed in there, `scripts/access-token/graph-explorer-token.js` (a `playwright-cli run-code` script) piped into `python3 -I scripts/access-token/write-session.py <sessionFile>` writes the file and prints only the account, expiry and scopes.
+- Tokens last about an hour and are never refreshed or stored in the connection files. Commands fail with "has expired" until the session file is rewritten. Scopes are whatever Graph Explorer was granted (check `Chat.Read` before Teams chat commands).
+- Switch back to another connection afterwards with `m365 connection use --name <name>`.
 
 ### `fedAuth` cookie authentication (SharePoint REST only)
 

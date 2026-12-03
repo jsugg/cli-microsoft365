@@ -4,6 +4,7 @@ import assert from 'assert';
 import clipboard from 'clipboardy';
 import fs from 'fs';
 import 'node-forge';
+import path from 'path';
 import sinon from 'sinon';
 import { Auth, AuthType, CertificateType, CloudType, Connection, InteractiveAuthorizationCodeResponse, InteractiveAuthorizationErrorResponse } from './Auth.js';
 import authServer from './AuthServer.js';
@@ -2249,6 +2250,109 @@ describe('Auth', () => {
       assert.strictEqual(auth.connection.spoUrl, 'https://contoso.sharepoint.com');
       assert.strictEqual(auth.connection.identityName, 'user@contoso.com');
       assert.strictEqual(auth.defaultResource, 'https://contoso.sharepoint.com');
+    });
+  });
+  describe('AccessToken', () => {
+    const jwt = (claims: any): string => `${Buffer.from('{"alg":"none"}').toString('base64url')}.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.sig`;
+    const graphToken = jwt({ upn: 'user@contoso.com', oid: 'oid-1', tid: 'tid-1', scp: 'Chat.Read' });
+
+    afterEach(() => {
+      sinonUtil.restore([
+        fs.existsSync
+      ]);
+    });
+
+    it('returns the latest unexpired token for the requested origin', () => {
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        account: 'user@contoso.com',
+        tokens: [
+          { resource: 'https://graph.microsoft.com', accessToken: 'old', expiresOn: new Date(Date.now() + 600000).toISOString() },
+          { resource: 'https://graph.microsoft.com/', accessToken: graphToken, expiresOn: Math.floor(Date.now() / 1000) + 3600 },
+          { resource: 'https://graph.microsoft.com', accessToken: 'expired', expiresOn: 1000 },
+          { resource: 'https://contoso.sharepoint.com', accessToken: 'spo', expiresOn: Math.floor(Date.now() / 1000) + 7200 }
+        ]
+      }));
+
+      assert.strictEqual(auth.getSessionAccessToken('https://graph.microsoft.com', '/tmp/at.json').accessToken, graphToken);
+    });
+
+    it('fails when the token for the origin is expired or missing', () => {
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        tokens: [{ resource: 'https://graph.microsoft.com', accessToken: 'expired', expiresOn: Math.floor(Date.now() / 1000) + 30 }]
+      }));
+
+      assert.throws(() => auth.getSessionAccessToken('https://graph.microsoft.com', '/tmp/at.json'), /has expired/);
+      assert.throws(() => auth.getSessionAccessToken('https://contoso.sharepoint.com', '/tmp/at.json'), /has no token for/);
+    });
+
+    it('rejects malformed session files', () => {
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({ tokens: [{ resource: 'https://graph.microsoft.com' }] }));
+      assert.throws(() => auth.readAccessTokenSession('/tmp/at.json'), /each token must have/);
+
+      readFileSyncStub.returns('not json');
+      assert.throws(() => auth.readAccessTokenSession('/tmp/at.json'), /failed to parse JSON/);
+    });
+
+    it('uses the session token, sets identity from its claims and never persists it', async () => {
+      sinonUtil.restore([
+        auth.storeConnectionInfo
+      ]);
+      const storage = new Map<string, string>();
+      sinon.stub(auth, 'getConnectionStorage').returns({
+        get: async () => storage.get('active') || '',
+        set: async (v: string) => { storage.set('active', v); },
+        remove: async () => { storage.delete('active'); }
+      });
+      sinon.stub(auth, 'getAllConnectionsStorage').returns({
+        get: async () => storage.get('all') || '[]',
+        set: async (v: string) => { storage.set('all', v); },
+        remove: async () => { storage.delete('all'); }
+      });
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        tokens: [{ resource: 'https://graph.microsoft.com', accessToken: graphToken, expiresOn: Math.floor(Date.now() / 1000) + 3600 }]
+      }));
+
+      (auth as any)._allConnections = [];
+      auth.connection.authType = AuthType.AccessToken;
+      auth.connection.sessionFile = '/tmp/at.json';
+
+      const token = await auth.ensureAccessToken('https://graph.microsoft.com', logger, true);
+
+      sinonUtil.restore([
+        auth.getConnectionStorage,
+        auth.getAllConnectionsStorage
+      ]);
+
+      assert.strictEqual(token, graphToken);
+      assert.strictEqual(auth.connection.active, true);
+      assert.strictEqual(auth.connection.identityName, 'user@contoso.com');
+      assert.strictEqual(auth.connection.identityTenantId, 'tid-1');
+      assert.strictEqual(auth.connection.accessTokens['https://graph.microsoft.com'].accessToken, graphToken);
+      assert.strictEqual((storage.get('active') || '').includes(graphToken), false);
+      assert.strictEqual((storage.get('all') || '').includes(graphToken), false);
+      assert.deepStrictEqual(JSON.parse(storage.get('active') || '{}').accessTokens, {});
+    });
+
+    it('loads the session token when restoring an accessToken connection', async () => {
+      sinonUtil.restore((auth as any).getConnectionInfoFromStorage);
+      sinon.stub(auth as any, 'getConnectionInfoFromStorage').resolves({ authType: AuthType.AccessToken, sessionFile: '/tmp/at.json', accessTokens: {} });
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        tokens: [{ resource: 'https://graph.microsoft.com', accessToken: graphToken, expiresOn: Math.floor(Date.now() / 1000) + 3600 }]
+      }));
+
+      auth.connection.active = false;
+      await auth.restoreAuth();
+
+      assert.strictEqual(auth.connection.accessTokens['https://graph.microsoft.com'].accessToken, graphToken);
+    });
+
+    it('defaults the session file under the m365 config directory', () => {
+      assert.strictEqual(Auth.resolveSessionFilePath(undefined, AuthType.AccessToken).endsWith(`m365${path.sep}access-token-session.json`), true);
     });
   });
 });

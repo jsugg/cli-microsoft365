@@ -58,7 +58,7 @@ class LoginCommand extends Command {
 
   public getRefinedSchema(schema: typeof options): z.ZodObject<any> | undefined {
     return schema
-      .refine(options => typeof options.appId !== 'undefined' || cli.getClientId() || options.authType === 'identity' || options.authType === 'federatedIdentity' || options.authType === 'fedAuth', {
+      .refine(options => typeof options.appId !== 'undefined' || cli.getClientId() || options.authType === 'identity' || options.authType === 'federatedIdentity' || options.authType === 'fedAuth' || options.authType === 'accessToken', {
         error: `appId is required. TIP: use the "m365 setup" command to configure the default appId.`,
         path: ['appId'],
         params: {
@@ -195,6 +195,19 @@ class LoginCommand extends Command {
       }
     }
 
+    if (authType === AuthType.AccessToken) {
+      if (Auth.resolveSessionFilePath(options.sessionFile, AuthType.AccessToken) !== auth.connection.sessionFile) {
+        return true;
+      }
+      try {
+        auth.getSessionAccessToken(auth.defaultResource, auth.connection.sessionFile);
+        return false;
+      }
+      catch {
+        return true;
+      }
+    }
+
     const now: Date = new Date();
     const accessToken: AccessToken | undefined = auth.connection.accessTokens[auth.defaultResource];
 
@@ -296,6 +309,11 @@ class LoginCommand extends Command {
         auth.connection.name = args.options.connectionName || auth.connection.identityName;
         break;
       }
+      case 'accessToken':
+        auth.connection.authType = AuthType.AccessToken;
+        auth.connection.sessionFile = Auth.resolveSessionFilePath(args.options.sessionFile, AuthType.AccessToken);
+        auth.connection.name = args.options.connectionName;
+        break;
     }
 
     auth.connection.cloudType = args.options.cloud;

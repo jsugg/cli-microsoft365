@@ -22,7 +22,7 @@ m365 login [options]
 : ID of the tenant from which accounts should authenticate. Use `common` or `organization` for multitenant apps. Defaults to `common` if not specified and if the config value `tenantId` and the environment variable `CLIMICROSOFT365_TENANT` are also not set.
 
 `-t, --authType [authType]`
-: The type of authentication to use. Allowed values `certificate`, `deviceCode`, `password`, `identity`, `federatedIdentity`, `browser`, `secret`, `fedAuth`. Default `deviceCode`
+: The type of authentication to use. Allowed values `certificate`, `deviceCode`, `password`, `identity`, `federatedIdentity`, `browser`, `secret`, `fedAuth`, `accessToken`. Default `deviceCode`
 
 `-u, --userName [userName]`
 : Name of the user to authenticate. Required when `authType` is set to `password`
@@ -43,7 +43,7 @@ m365 login [options]
 : Client Secret of the Microsoft Entra application to use for authentication. Required when `authType` is set to `secret`.
 
 `--sessionFile [sessionFile]`
-: Path to the JSON file containing SharePoint FedAuth cookies when `authType` is set to `fedAuth`. Defaults to `$XDG_CONFIG_HOME/insights/sharepoint-session.json` (`~/.config/insights/sharepoint-session.json`).
+: Path to the JSON file containing SharePoint FedAuth cookies when `authType` is set to `fedAuth`, or stored access tokens when `authType` is set to `accessToken`. Defaults to `$XDG_CONFIG_HOME/insights/sharepoint-session.json` for `fedAuth` and `$XDG_CONFIG_HOME/m365/access-token-session.json` for `accessToken`.
 
 `--url [url]`
 : SharePoint site URL to associate with the connection when `authType` is set to `fedAuth`. Defaults to the `base` URL in the session file.
@@ -104,6 +104,8 @@ To log in to Microsoft 365 using a certificate or secret, you will typically [cr
 Managed identity in Azure Cloud Shell is the identity of the user. It is neither system- nor user-assigned and it can't be configured. To log in to Microsoft 365 using managed identity in Azure Cloud Shell, set `authType` to `identity` and don't specify the `userName` option.
 
 When using `fedAuth`, the CLI authenticates with SharePoint `FedAuth` session cookies from `--sessionFile` (defaulting to `~/.config/insights/sharepoint-session.json`) without requiring an `appId`. This mode only supports SharePoint REST API (`/_api/...`) requests and cannot be used with Microsoft Graph or other non-SharePoint endpoints.
+
+When using `accessToken`, the CLI uses delegated access tokens you already hold, read from `--sessionFile` as `{ "account": "<user>", "tokens": [{ "resource": "https://graph.microsoft.com", "accessToken": "...", "expiresOn": <epoch seconds or ISO date> }] }`. No `appId` is required. Each request uses the latest unexpired token whose resource matches the request's origin. Tokens are not refreshed and are not copied into the CLI's connection store; when they expire, write a fresh session file. Keep the file readable only by you (`chmod 600`).
 
 When connecting to clouds other than `Public`, you'll need to use a Microsoft Entra application registered in a directory provisioned in that cloud. If you try to login using the default Microsoft Entra application, login will fail.
 
@@ -251,6 +253,12 @@ Log in to SharePoint using a FedAuth cookie session file.
 
 ```sh
 m365 login --authType fedAuth
+```
+
+Log in to Microsoft Graph using an access token session file.
+
+```sh
+m365 login --authType accessToken --sessionFile ~/.config/m365/access-token-session.json
 ```
 
 Ensures that the user is signed in, initiates the login flow if the user isn't signed in

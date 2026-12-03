@@ -1156,4 +1156,30 @@ describe(commands.LOGIN, () => {
       sinonUtil.restore(fs.existsSync);
     }
   });
+
+  it('logs in with an access token session without requiring appId', async () => {
+    sinon.stub(fs, 'existsSync').returns(true);
+    sinonUtil.restore(auth.ensureAccessToken);
+    sinon.stub(auth, 'ensureAccessToken').callsFake(async () => {
+      auth.connection.identityName = 'user@contoso.com';
+      auth.connection.name = auth.connection.name || 'user@contoso.com';
+      return 'token';
+    });
+
+    try {
+      await command.action(logger, {
+        options: commandOptionsSchema.parse({
+          authType: 'accessToken',
+          sessionFile: '/tmp/at-session.json'
+        })
+      });
+
+      assert.strictEqual(auth.connection.authType, AuthType.AccessToken);
+      assert.strictEqual(auth.connection.sessionFile, '/tmp/at-session.json');
+      assert.strictEqual(auth.connection.identityName, 'user@contoso.com');
+    }
+    finally {
+      sinonUtil.restore(fs.existsSync);
+    }
+  });
 });

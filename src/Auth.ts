@@ -42,6 +42,17 @@ export interface FedAuthSessionFile {
   cookies: FedAuthSessionCookie[];
 }
 
+export interface AccessTokenSessionEntry {
+  resource: string;
+  accessToken: string;
+  expiresOn: string | number;
+}
+
+export interface AccessTokenSessionFile {
+  account?: string;
+  tokens: AccessTokenSessionEntry[];
+}
+
 export interface InteractiveAuthorizationCodeResponse {
   code: string;
   redirectUri: string;
@@ -84,7 +95,7 @@ export class Connection {
   spoUrl?: string;
   // SharePoint tenantId used to execute CSOM requests
   spoTenantId?: string;
-  // Path to the FedAuth cookie session JSON file (used with AuthType.FedAuth)
+  // Path to the session JSON file (FedAuth cookies or stored access tokens)
   sessionFile?: string;
   // ID of the Microsoft Entra ID app used to authenticate
   appId?: string;
@@ -127,7 +138,8 @@ export enum AuthType {
   FederatedIdentity = 'federatedIdentity',
   Browser = 'browser',
   Secret = 'secret',
-  FedAuth = 'fedAuth'
+  FedAuth = 'fedAuth',
+  AccessToken = 'accessToken'
 }
 
 export enum CertificateType {
@@ -176,8 +188,13 @@ export class Auth {
     return path.join(xdgConfigHome, 'insights', 'sharepoint-session.json');
   }
 
-  public static resolveSessionFilePath(sessionFile?: string): string {
-    const rawPath = sessionFile || Auth.defaultFedAuthSessionFile();
+  public static defaultAccessTokenSessionFile(): string {
+    const xdgConfigHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+    return path.join(xdgConfigHome, 'm365', 'access-token-session.json');
+  }
+
+  public static resolveSessionFilePath(sessionFile?: string, authType: AuthType = AuthType.FedAuth): string {
+    const rawPath = sessionFile || (authType === AuthType.AccessToken ? Auth.defaultAccessTokenSessionFile() : Auth.defaultFedAuthSessionFile());
     if (rawPath === '~') {
       return os.homedir();
     }
@@ -286,6 +303,73 @@ export class Auth {
     };
   }
 
+  public readAccessTokenSession(sessionFile?: string): AccessTokenSessionFile {
+    const filePath = Auth.resolveSessionFilePath(sessionFile || this.connection.sessionFile, AuthType.AccessToken);
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`Access token session file '${filePath}' does not exist.`);
+    }
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    }
+    catch {
+      throw new Error(`Invalid access token session file '${filePath}': failed to parse JSON.`);
+    }
+
+    if (!parsed || !Array.isArray(parsed.tokens)) {
+      throw new Error(`Invalid access token session file '${filePath}': expected a "tokens" array.`);
+    }
+
+    for (const row of parsed.tokens) {
+      if (!row || typeof row !== 'object' || typeof row.resource !== 'string' || typeof row.accessToken !== 'string' ||
+        (typeof row.expiresOn !== 'string' && typeof row.expiresOn !== 'number')) {
+        throw new Error(`Invalid access token session file '${filePath}': each token must have string "resource" and "accessToken" and an "expiresOn".`);
+      }
+    }
+
+    return {
+      account: typeof parsed.account === 'string' ? parsed.account : undefined,
+      tokens: parsed.tokens
+    };
+  }
+
+  public getSessionAccessToken(resource: string, sessionFile?: string): AccessToken {
+    const filePath = Auth.resolveSessionFilePath(sessionFile || this.connection.sessionFile, AuthType.AccessToken);
+    const session = this.readAccessTokenSession(filePath);
+    let origin: string;
+    try {
+      origin = new URL(resource).origin.toLowerCase();
+    }
+    catch {
+      throw new Error(`Authentication type 'accessToken' cannot be used with '${resource}'.`);
+    }
+
+    const matching = session.tokens.filter(t => {
+      try {
+        return new URL(t.resource).origin.toLowerCase() === origin;
+      }
+      catch {
+        return false;
+      }
+    });
+    if (matching.length === 0) {
+      throw new Error(`Access token session in '${filePath}' has no token for '${origin}'.`);
+    }
+
+    const skewMs = 60 * 1000;
+    const now = Date.now();
+    const valid = matching
+      .map(t => ({ accessToken: t.accessToken, expiresOn: typeof t.expiresOn === 'number' ? new Date(t.expiresOn * 1000) : new Date(t.expiresOn) }))
+      .filter(t => !isNaN(t.expiresOn.getTime()) && t.expiresOn.getTime() - skewMs > now)
+      .sort((a, b) => b.expiresOn.getTime() - a.expiresOn.getTime());
+    if (valid.length === 0) {
+      throw new Error(`Access token session in '${filePath}' has expired for '${origin}'. Please refresh the session file.`);
+    }
+
+    return valid[0];
+  }
+
   public getFedAuthCookieHeader(sessionFile?: string): string {
     const session = this.readFedAuthSession(sessionFile);
     return session.cookies.map(c => `${c.name}=${c.value}`).join('; ');
@@ -331,6 +415,14 @@ export class Auth {
     try {
       const connection: Connection = await this.getConnectionInfoFromStorage();
       this._connection = Object.assign(this._connection, connection);
+      if (this._connection.authType === AuthType.AccessToken) {
+        try {
+          this._connection.accessTokens[this.defaultResource] = this.getSessionAccessToken(this.defaultResource);
+        }
+        catch {
+          // ensureAccessToken reports the session error when a command needs a token
+        }
+      }
     }
     catch {
       // Do nothing
@@ -373,6 +465,33 @@ export class Auth {
       }
 
       return '';
+    }
+
+    if (this.connection.authType === AuthType.AccessToken) {
+      const sessionFile = Auth.resolveSessionFilePath(this.connection.sessionFile, AuthType.AccessToken);
+      const token = this.getSessionAccessToken(resource, sessionFile);
+      this.connection.sessionFile = sessionFile;
+      this.connection.accessTokens[resource] = token;
+      this.connection.active = true;
+      this.connection.identityName = accessTokenUtil.accessToken.getUserNameFromAccessToken(token.accessToken) || this.connection.identityName || 'accessToken';
+      this.connection.identityId = `accessToken:${accessTokenUtil.accessToken.getUserIdFromAccessToken(token.accessToken) || this.connection.identityName}|${sessionFile}`;
+      this.connection.identityTenantId = accessTokenUtil.accessToken.getTenantIdFromAccessToken(token.accessToken) || this.connection.identityTenantId;
+      this.connection.name = this.connection.name || this.connection.identityName;
+
+      try {
+        await this.storeConnectionInfo();
+      }
+      catch (ex: any) {
+        if (debug) {
+          await logger.logToStderr(new CommandError(ex));
+        }
+      }
+
+      if (debug) {
+        await logger.logToStderr(`Using access token session from '${sessionFile}' for '${resource}', valid until ${(token.expiresOn as Date).toISOString()}.`);
+      }
+
+      return token.accessToken;
     }
 
     const now: Date = new Date();
@@ -1091,7 +1210,7 @@ export class Auth {
 
   public async storeConnectionInfo(): Promise<void> {
     const connectionStorage = this.getConnectionStorage();
-    await connectionStorage.set(JSON.stringify(this.connection));
+    await connectionStorage.set(JSON.stringify(this.connection, Auth.omitSessionAccessTokens));
 
     let allConnections = await this.getAllConnections();
 
@@ -1106,7 +1225,14 @@ export class Auth {
 
     this._allConnections = allConnections;
     const allConnectionsStorage = this.getAllConnectionsStorage();
-    await allConnectionsStorage.set(JSON.stringify(allConnections));
+    await allConnectionsStorage.set(JSON.stringify(allConnections, Auth.omitSessionAccessTokens));
+  }
+
+  private static omitSessionAccessTokens(this: any, key: string, value: any): any {
+    if (key === 'accessTokens' && this && this.authType === AuthType.AccessToken) {
+      return {};
+    }
+    return value;
   }
 
   public async clearConnectionInfo(): Promise<void> {
@@ -1149,7 +1275,7 @@ export class Auth {
     const connectionStorage = this.getConnectionStorage();
     const allConnectionsStorage = this.getAllConnectionsStorage();
 
-    await allConnectionsStorage.set(JSON.stringify(this._allConnections));
+    await allConnectionsStorage.set(JSON.stringify(this._allConnections, Auth.omitSessionAccessTokens));
 
     if (isCurrentConnection) {
       await connectionStorage.remove();
