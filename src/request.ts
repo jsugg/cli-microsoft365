@@ -184,12 +184,8 @@ class Request {
     try {
       const isAnonymous = Boolean(options.headers && options.headers['x-anonymous']);
 
-      if (!isAnonymous && auth.connection.authType === AuthType.FedAuth) {
-        const requestUrl = options.url as string;
+      if (!isAnonymous && auth.connection.authType === AuthType.FedAuth && Auth.isSharePointUrl(options.url as string, auth.connection.spoUrl)) {
         const resourceUrl = options.headers && options.headers['x-resource'] ? options.headers['x-resource'] as string : undefined;
-        if (!Auth.isSharePointUrl(requestUrl, auth.connection.spoUrl)) {
-          throw new Error(`Authentication type 'fedAuth' only supports HTTPS SharePoint REST API (/_api/...) requests to the authenticated SharePoint origin and cannot be used with '${requestUrl}'.`);
-        }
         if (resourceUrl && !Auth.isSharePointUrl(resourceUrl, auth.connection.spoUrl)) {
           throw new Error(`Authentication type 'fedAuth' only supports HTTPS SharePoint REST API (/_api/...) requests to the authenticated SharePoint origin and cannot be used with '${resourceUrl}'.`);
         }
@@ -224,6 +220,9 @@ class Request {
           const url = options.headers && options.headers['x-resource'] ? options.headers['x-resource'] : options.url;
           const resource: string = Auth.getResourceFromUrl(url as string);
           accessToken = await auth.ensureAccessToken(resource, this._logger as Logger, this._debug);
+          if (accessToken === '' && auth.connection.authType === AuthType.FedAuth) {
+            throw new Error(`Authentication type 'fedAuth' only supports HTTPS SharePoint REST API (/_api/...) requests to the authenticated SharePoint origin and cannot be used with '${options.url}'.`);
+          }
         }
 
         if (options.headers) {

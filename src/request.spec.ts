@@ -2,7 +2,7 @@ import assert from 'assert';
 import { ClientRequest } from 'http';
 import https from 'https';
 import sinon from 'sinon';
-import auth, { AuthType, CloudType } from './Auth.js';
+import auth, { Auth, AuthType, CloudType } from './Auth.js';
 import { Logger } from './cli/Logger.js';
 import _request, { CliRequestOptions } from './request.js';
 import { sinonUtil } from './utils/sinonUtil.js';
@@ -664,7 +664,8 @@ describe('Request', () => {
       auth.connection.sessionFile = originalSessionFile;
       _request.clearFormDigests();
       sinonUtil.restore([
-        auth.getFedAuthCookieHeader
+        auth.getFedAuthCookieHeader,
+        auth.getSessionAccessToken
       ]);
     });
 
@@ -716,14 +717,37 @@ describe('Request', () => {
       assert.strictEqual(calls[2].headers['X-RequestDigest'], 'digest-123');
     });
 
-    it('rejects non-SharePoint URLs when using FedAuth', async () => {
+    it('rejects non-SharePoint URLs when using FedAuth without an access token session', async () => {
+      sinonUtil.restore(auth.ensureAccessToken);
+      sinon.stub(auth, 'getSessionAccessToken').throws(new Error('Access token session file does not exist.'));
+      const reqStub = sinon.stub(_request as any, 'req').resolves({ data: {} });
       await assert.rejects(
         _request.get({ url: 'https://graph.microsoft.com/v1.0/me' }),
         /only supports HTTPS SharePoint REST API/
       );
+      assert.strictEqual(reqStub.called, false);
+    });
+
+    it('sends the session access token instead of cookies on Graph requests when using FedAuth', async () => {
+      sinonUtil.restore(auth.ensureAccessToken);
+      const getToken = sinon.stub(auth, 'getSessionAccessToken').returns({ accessToken: 'graph-token', expiresOn: new Date(Date.now() + 3600000) });
+      sinon.stub(auth, 'getFedAuthCookieHeader').returns('FedAuth=abc; rtFa=def');
+      let capturedHeaders: any;
+      sinon.stub(_request as any, 'req').callsFake(async (opts: any) => {
+        capturedHeaders = opts.headers;
+        return { data: {} };
+      });
+
+      await _request.get({ url: 'https://graph.microsoft.com/v1.0/me', headers: {} });
+
+      assert.strictEqual(capturedHeaders.authorization, 'Bearer graph-token');
+      assert.strictEqual(capturedHeaders.cookie, undefined);
+      assert.strictEqual(getToken.firstCall.args[1], Auth.defaultAccessTokenSessionFile());
     });
 
     it('rejects outside destination URL even when x-resource points to SharePoint', async () => {
+      sinonUtil.restore(auth.ensureAccessToken);
+      sinon.stub(auth, 'ensureAccessToken').resolves('');
       const reqStub = sinon.stub(_request as any, 'req').resolves({ data: {} });
       await assert.rejects(
         _request.get({
@@ -736,6 +760,8 @@ describe('Request', () => {
     });
 
     it('rejects plaintext HTTP SharePoint URLs when using FedAuth', async () => {
+      sinonUtil.restore(auth.ensureAccessToken);
+      sinon.stub(auth, 'getSessionAccessToken').throws(new Error('Access token session file does not exist.'));
       const reqStub = sinon.stub(_request as any, 'req').resolves({ data: {} });
       await assert.rejects(
         _request.get({ url: 'http://contoso.sharepoint.com/_api/web' }),
