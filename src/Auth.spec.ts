@@ -2129,7 +2129,8 @@ describe('Auth', () => {
   describe('FedAuth', () => {
     afterEach(() => {
       sinonUtil.restore([
-        fs.existsSync
+        fs.existsSync,
+        auth.getSessionAccessToken
       ]);
     });
 
@@ -2166,14 +2167,25 @@ describe('Auth', () => {
       assert.throws(() => auth.readFedAuthSession('/tmp/sp-session.json'), /has expired or is missing the FedAuth cookie/);
     });
 
-    it('rejects non-SharePoint resources in ensureAccessToken', async () => {
+    it('rejects non-SharePoint resources in ensureAccessToken without an access token session', async () => {
       auth.connection.authType = AuthType.FedAuth;
       auth.connection.spoUrl = 'https://contoso.sharepoint.com';
+      sinon.stub(auth, 'getSessionAccessToken').throws(new Error('Access token session file does not exist.'));
 
       await assert.rejects(
         auth.ensureAccessToken('https://graph.microsoft.com', logger),
-        /only supports SharePoint REST API/
+        /only supports HTTPS SharePoint REST API.*does not exist/
       );
+    });
+
+    it('returns the session access token for non-SharePoint resources in ensureAccessToken', async () => {
+      auth.connection.authType = AuthType.FedAuth;
+      auth.connection.spoUrl = 'https://contoso.sharepoint.com';
+      const getToken = sinon.stub(auth, 'getSessionAccessToken').returns({ accessToken: 'graph-token', expiresOn: new Date(Date.now() + 3600000) });
+
+      assert.strictEqual(await auth.ensureAccessToken('https://graph.microsoft.com', logger, true), 'graph-token');
+      assert.strictEqual(auth.connection.accessTokens['https://graph.microsoft.com'].accessToken, 'graph-token');
+      assert(getToken.calledWith('https://graph.microsoft.com', Auth.defaultAccessTokenSessionFile()));
     });
 
     it('rejects non-HTTPS SharePoint URLs and mismatched SharePoint origins', () => {
@@ -2349,6 +2361,32 @@ describe('Auth', () => {
       await auth.restoreAuth();
 
       assert.strictEqual(auth.connection.accessTokens['https://graph.microsoft.com'].accessToken, graphToken);
+    });
+
+    it('loads the Graph session token under the default resource when restoring a fedAuth connection', async () => {
+      sinonUtil.restore((auth as any).getConnectionInfoFromStorage);
+      sinon.stub(auth as any, 'getConnectionInfoFromStorage').resolves({ authType: AuthType.FedAuth, spoUrl: 'https://contoso.sharepoint.com', accessTokens: {} });
+      sinon.stub(fs, 'existsSync').returns(true);
+      readFileSyncStub.returns(JSON.stringify({
+        tokens: [{ resource: 'https://graph.microsoft.com', accessToken: graphToken, expiresOn: Math.floor(Date.now() / 1000) + 3600 }]
+      }));
+
+      auth.connection.active = false;
+      await auth.restoreAuth();
+
+      assert.strictEqual(auth.connection.accessTokens['https://graph.microsoft.com'].accessToken, graphToken);
+      assert.strictEqual(auth.connection.accessTokens['https://contoso.sharepoint.com'].accessToken, graphToken);
+    });
+
+    it('restores a fedAuth connection without a Graph session token', async () => {
+      sinonUtil.restore((auth as any).getConnectionInfoFromStorage);
+      sinon.stub(auth as any, 'getConnectionInfoFromStorage').resolves({ authType: AuthType.FedAuth, spoUrl: 'https://contoso.sharepoint.com', accessTokens: {} });
+      sinon.stub(fs, 'existsSync').returns(false);
+
+      auth.connection.active = false;
+      await auth.restoreAuth();
+
+      assert.strictEqual(auth.connection.accessTokens['https://contoso.sharepoint.com'], undefined);
     });
 
     it('defaults the session file under the m365 config directory', () => {

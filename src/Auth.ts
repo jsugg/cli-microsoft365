@@ -423,6 +423,18 @@ export class Auth {
           // ensureAccessToken reports the session error when a command needs a token
         }
       }
+      else if (this._connection.authType === AuthType.FedAuth) {
+        // Graph commands read the signed-in user from the Graph or the default resource's token
+        try {
+          const graph = Auth.getEndpointForResource('https://graph.microsoft.com', this._connection.cloudType);
+          const token = this.getSessionAccessToken(graph, Auth.defaultAccessTokenSessionFile());
+          this._connection.accessTokens[graph] = token;
+          this._connection.accessTokens[this.defaultResource] = token;
+        }
+        catch {
+          // ensureAccessToken reports the session error when a command needs a token
+        }
+      }
     }
     catch {
       // Do nothing
@@ -432,7 +444,18 @@ export class Auth {
   public async ensureAccessToken(resource: string, logger: Logger, debug: boolean = false, fetchNew: boolean = false): Promise<string> {
     if (this.connection.authType === AuthType.FedAuth) {
       if (!Auth.isSharePointUrl(resource, this.connection.spoUrl)) {
-        throw new Error(`Authentication type 'fedAuth' only supports SharePoint REST API (/_api/...) requests and cannot be used with '${resource}'.`);
+        const tokenFile = Auth.defaultAccessTokenSessionFile();
+        try {
+          const token = this.getSessionAccessToken(resource, tokenFile);
+          this.connection.accessTokens[resource] = token;
+          if (debug) {
+            await logger.logToStderr(`Using access token session from '${tokenFile}' for '${resource}', valid until ${(token.expiresOn as Date).toISOString()}.`);
+          }
+          return token.accessToken;
+        }
+        catch (err: any) {
+          throw new Error(`Authentication type 'fedAuth' only supports HTTPS SharePoint REST API (/_api/...) requests to the authenticated SharePoint origin, and no access token is usable for '${resource}': ${err.message}`);
+        }
       }
 
       const sessionFile = Auth.resolveSessionFilePath(this.connection.sessionFile);
@@ -1229,7 +1252,7 @@ export class Auth {
   }
 
   private static omitSessionAccessTokens(this: any, key: string, value: any): any {
-    if (key === 'accessTokens' && this && this.authType === AuthType.AccessToken) {
+    if (key === 'accessTokens' && this && (this.authType === AuthType.AccessToken || this.authType === AuthType.FedAuth)) {
       return {};
     }
     return value;

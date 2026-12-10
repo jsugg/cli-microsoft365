@@ -103,7 +103,7 @@ To log in to Microsoft 365 using a certificate or secret, you will typically [cr
 
 Managed identity in Azure Cloud Shell is the identity of the user. It is neither system- nor user-assigned and it can't be configured. To log in to Microsoft 365 using managed identity in Azure Cloud Shell, set `authType` to `identity` and don't specify the `userName` option.
 
-When using `fedAuth`, the CLI authenticates with SharePoint `FedAuth` session cookies from `--sessionFile` (defaulting to `~/.config/insights/sharepoint-session.json`) without requiring an `appId`. This mode only supports SharePoint REST API (`/_api/...`) requests and cannot be used with Microsoft Graph or other non-SharePoint endpoints.
+When using `fedAuth`, the CLI authenticates with SharePoint `FedAuth` session cookies from `--sessionFile` (defaulting to `~/.config/insights/sharepoint-session.json`) without requiring an `appId`. Cookies are sent only to SharePoint REST API (`/_api/...`) requests. Other requests, such as Microsoft Graph, use the matching token from `$XDG_CONFIG_HOME/m365/access-token-session.json` (the `accessToken` session format below) and fail when it has none.
 
 When using `accessToken`, the CLI uses delegated access tokens you already hold, read from `--sessionFile` as `{ "account": "<user>", "tokens": [{ "resource": "https://graph.microsoft.com", "accessToken": "...", "expiresOn": <epoch seconds or ISO date> }] }`. No `appId` is required. Each request uses the latest unexpired token whose resource matches the request's origin. Tokens are not refreshed and are not copied into the CLI's connection store; when they expire, write a fresh session file. Keep the file readable only by you (`chmod 600`).
 

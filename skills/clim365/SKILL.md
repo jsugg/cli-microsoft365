@@ -123,5 +123,5 @@ m365 login --authType fedAuth [--sessionFile <path>] [--url <spoUrl>] [--connect
 ```
 
 - Default `--sessionFile`: `~/.config/insights/sharepoint-session.json` (JSON format: `{ "base": "https://<tenant>.sharepoint.com", "account": "<user>", "saved_at": <epoch>, "cookies": [{ "name": "FedAuth", "value": "...", "expires": <epoch|-1> }, ...] }`).
-- No `--appId` is required. Only SharePoint REST API (`spo` / `/_api/...`) requests are supported — Microsoft Graph, Entra, Teams, and Outlook commands will be rejected.
+- No `--appId` is required. Cookies go only to SharePoint REST API (`spo` / `/_api/...`) requests. Graph commands (Teams, Outlook, ...) use the token in `~/.config/m365/access-token-session.json` when it has a valid one for that origin, and fail otherwise.
 - If a session file is missing or expired, capture a fresh `FedAuth` + `rtFa` cookie set by signing into `https://<tenant>.sharepoint.com/` in a browser (completing Microsoft Authenticator / MFA there) and writing the cookies to the session file (`chmod 600`).

@@ -1,7 +1,7 @@
 import assert from 'assert';
 import sinon from 'sinon';
 import { telemetry } from '../../telemetry.js';
-import auth from '../../Auth.js';
+import auth, { AuthType } from '../../Auth.js';
 import { Logger } from '../../cli/Logger.js';
 import { CommandError } from '../../Command.js';
 import { pid } from '../../utils/pid.js';
@@ -90,6 +90,87 @@ describe('GraphCommand', () => {
     const commandCommandActionSpy = sinon.spy(command, 'commandAction');
     await command.action(logger, { options: {} });
     assert(commandCommandActionSpy.called);
+  });
+
+  it('reports why a session-file connection has no Graph token', async () => {
+    sinon.stub(auth, 'restoreAuth').resolves();
+    const ensureAccessToken = sinon.stub(auth, 'ensureAccessToken').rejects(new Error('Access token session has expired.'));
+    const command = new MockCommand();
+    const logger: Logger = {
+      log: async () => { },
+      logRaw: async () => { },
+      logToStderr: async () => { }
+    };
+    const originalAuthType = auth.connection.authType;
+    const originalAccessTokens = auth.connection.accessTokens;
+    auth.connection.active = true;
+    auth.connection.authType = AuthType.FedAuth;
+    auth.connection.accessTokens = {};
+    const commandCommandActionSpy = sinon.spy(command, 'commandAction');
+    try {
+      await assert.rejects(command.action(logger, { options: {} }), new CommandError('Access token session has expired.'));
+      assert(commandCommandActionSpy.notCalled);
+      assert(ensureAccessToken.calledWith('https://graph.microsoft.com'));
+    }
+    finally {
+      auth.connection.authType = originalAuthType;
+      auth.connection.accessTokens = originalAccessTokens;
+      ensureAccessToken.restore();
+    }
+  });
+
+  it('executes command when a session-file connection has a Graph token', async () => {
+    sinon.stub(auth, 'restoreAuth').resolves();
+    const ensureAccessToken = sinon.stub(auth, 'ensureAccessToken').resolves('token');
+    const command = new MockCommand();
+    const logger: Logger = {
+      log: async () => { },
+      logRaw: async () => { },
+      logToStderr: async () => { }
+    };
+    const originalAuthType = auth.connection.authType;
+    const originalAccessTokens = auth.connection.accessTokens;
+    auth.connection.active = true;
+    auth.connection.authType = AuthType.AccessToken;
+    auth.connection.accessTokens = { 'https://graph.microsoft.com': { accessToken: 'token', expiresOn: new Date(Date.now() + 3600000) } };
+    const commandCommandActionSpy = sinon.spy(command, 'commandAction');
+    try {
+      await command.action(logger, { options: {} });
+      assert(commandCommandActionSpy.called);
+      assert(ensureAccessToken.notCalled);
+    }
+    finally {
+      auth.connection.authType = originalAuthType;
+      auth.connection.accessTokens = originalAccessTokens;
+      ensureAccessToken.restore();
+    }
+  });
+
+  it('executes command when a session-file connection loads its Graph token on demand', async () => {
+    sinon.stub(auth, 'restoreAuth').resolves();
+    const ensureAccessToken = sinon.stub(auth, 'ensureAccessToken').resolves('token');
+    const command = new MockCommand();
+    const logger: Logger = {
+      log: async () => { },
+      logRaw: async () => { },
+      logToStderr: async () => { }
+    };
+    const originalAuthType = auth.connection.authType;
+    const originalAccessTokens = auth.connection.accessTokens;
+    auth.connection.active = true;
+    auth.connection.authType = AuthType.FedAuth;
+    auth.connection.accessTokens = {};
+    const commandCommandActionSpy = sinon.spy(command, 'commandAction');
+    try {
+      await command.action(logger, { options: {} });
+      assert(commandCommandActionSpy.called);
+      assert(ensureAccessToken.calledOnce);
+    }
+    finally {
+      auth.connection.authType = originalAuthType;
+      auth.connection.accessTokens = originalAccessTokens;
+      ensureAccessToken.restore();
+    }
   });
 
   it('returns correct resource', () => {
